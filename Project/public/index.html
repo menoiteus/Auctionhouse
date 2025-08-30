@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Item Price Tracker</title>
+<script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/luxon/build/global/luxon.min.js"></script>
+<style>
+body { font-family: Arial, sans-serif; background: #f7f7f7; margin: 0; padding: 20px; }
+h1 { text-align: center; margin-bottom: 8px; }
+.controls { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+.controls-left { display: flex; gap: 10px; align-items: center; }
+.controls-right { display: flex; gap: 10px; align-items: center; }
+.controls input[type="search"] { padding: 6px 8px; width: 320px; max-width: 60vw; border: 1px solid #ccc; border-radius: 4px; font-size: 14px; }
+.controls label.group-toggle { display: flex; align-items: center; gap: 6px; }
+.controls button { padding: 6px 10px; font-size: 14px; border-radius: 4px; border: 1px solid #ccc; cursor: pointer; }
+.legend { font-size: 0.85em; color: #555; margin-bottom: 5px; }
+.table-container { height: 500px; overflow: auto; border: 1px solid #ddd; background: white; box-shadow: 0 2px 6px rgba(0,0,0,0.1); position: relative; }
+table { border-collapse: collapse; width: 100%; min-width: 900px; table-layout: fixed; }
+colgroup col:nth-child(1) { width: 120px; }
+colgroup col:nth-child(2) { width: 250px; }
+colgroup col:nth-child(3) { width: 180px; }
+colgroup col:nth-child(4) { width: 80px; }
+colgroup col:nth-child(5) { width: 100px; }
+colgroup col:nth-child(6) { width: 150px; }
+thead { position: sticky; top: 0; background: #eee; z-index: 2; }
+th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid #ddd; height: 35px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+th { cursor: pointer; user-select: none; position: relative; }
+th.no-sort { cursor: default; }
+th .arrow { margin-left: 6px; font-size: 0.8em; display: inline-flex; align-items: center; gap: 2px; }
+th .arrow span.priority { font-size: 0.7em; color: #555; }
+th .arrow.high { color: #222; }
+th .arrow.medium { color: #555; }
+th .arrow.low { color: #888; }
+th::after { content: attr(title); font-size: 0.7em; color: #666; position: absolute; bottom: -1.2em; left: 2px; display: block; }
+tr:hover td { background: #f0f0f0; }
+.group-row { cursor: pointer; font-weight: 600; transition: background 0.2s; }
+.group-row:hover { background: #f2f2f2; }
+.group-row .toggle { display: inline-block; width: 14px; text-align: center; margin-right: 6px; color: #333; user-select: none; }
+.child-row td { background: transparent; }
+.child-row td.item-cell { padding-left: 20px; }
+.log { margin-top: 20px; background: #fff; padding: 10px; border: 1px solid #ddd; max-height: 200px; overflow-y: auto; font-size: 0.9em; }
+tbody { will-change: transform; }
+.no-rows { color: #666; font-style: italic; }
+mark { background: #ffeb3b; color: inherit; padding: 0 2px; border-radius: 2px; }
+</style>
+</head>
+<body>
+<h1>Item Price Tracker</h1>
+
+<div class="controls">
+  <div class="controls-left">
+    <label for="orderFilter">Filter Orders:</label>
+    <select id="orderFilter" aria-label="Filter orders">
+      <option value="all">All</option>
+      <option value="buy">Buy</option>
+      <option value="sell">Sell</option>
+    </select>
+    <label class="group-toggle" title="Group identical items by itemName + orderType">
+      <input id="groupToggle" type="checkbox" /> Group identical items
+    </label>
+  </div>
+  <div class="controls-right">
+    <input id="searchBox" type="search" placeholder="Search items..." aria-label="Search items" />
+    <button id="resetBtn" title="Reset filters, search, grouping, and sorting">Reset</button>
+  </div>
+</div>
+
+<div class="legend">Shift-click headers for multi-sort. Numbers show sort priority.</div>
+
+<div class="table-container" id="tableContainer">
+<table id="itemTable" aria-live="polite">
+<colgroup>
+  <col><col><col><col><col><col>
+</colgroup>
+<thead>
+<tr>
+  <th class="no-sort">Order Type</th>
+  <th data-key="itemName" title="Shift-click to multi-sort">Item</th>
+  <th data-key="category" title="Shift-click to multi-sort">Category</th>
+  <th data-key="quality" title="Shift-click to multi-sort">Quality</th>
+  <th data-key="quantity" title="Shift-click to multi-sort">Quantity</th>
+  <th data-key="unitPrice" title="Shift-click to multi-sort">Unit Price</th>
+</tr>
+</thead>
+<tbody></tbody>
+</table>
+</div>
+
+<div class="log" id="log"></div>
+
+<script>
+let currentData=[], filteredData=[], displayData=[], groups={}, grouping=false;
+const expandedState={}, rowHeight=35, buffer=10;
+const tableContainer=document.getElementById("tableContainer");
+const tbody=document.querySelector("#itemTable tbody");
+const orderFilter=document.getElementById("orderFilter");
+const searchBox=document.getElementById("searchBox");
+const groupToggle=document.getElementById("groupToggle");
+const resetBtn=document.getElementById("resetBtn");
+let sortColumns=[];
+
+// Utilities
+function escapeHtml(str){if(str==null)return'';return String(str).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;").replaceAll("'","&#39;");}
+function escapeRegExp(s){return String(s).replace(/[.*+?^${}()|[\]\\]/g,"\\$&");}
+function highlightText(text,q){const qq=(q||'').trim();if(!qq)return escapeHtml(text||'');const safe=escapeHtml(text||'');const re=new RegExp(escapeRegExp(qq),"gi");return safe.replace(re,m=>`<mark>${m}</mark>`);}
+function formatWurmCurrency(amount){let g=Math.floor(amount/1000000);amount%=1000000;let s=Math.floor(amount/10000);amount%=10000;let c=Math.floor(amount/100);let i=amount%100;const parts=[];if(g)parts.push(g+"g");if(s)parts.push(s+"s");if(c)parts.push(c+"c");if(i)parts.push(i+"i");return parts.join(" ")||"0i";}
+function debounce(fn,wait){let t;return function(...args){clearTimeout(t);t=setTimeout(()=>fn.apply(this,args),wait);};}
+
+// Fetch
+async function fetchData(){
+  try{
+    const res = await axios.get("http://localhost:3000/api/items");
+    currentData=Array.isArray(res.data)?res.data:[];
+    const scrollPos = tableContainer.scrollTop;
+    applyFilterAndSort();
+    tableContainer.scrollTop = scrollPos;
+    logEvent("Updated with " + currentData.length + " items.");
+  }catch(err){console.error(err); logEvent("❌ Error fetching data.");}
+}
+
+// Grouping
+function buildGroups(){
+  const prevGroups = groups; groups = {};
+  filteredData.forEach(item=>{
+    const otKey=(String(item.orderType||'').toLowerCase().includes('buy')?'buy':String(item.orderType||'').toLowerCase().includes('sell')?'sell':String(item.orderType||''));
+    const nameKey=String(item.itemName||'').toLowerCase().trim();
+    const groupKey=`${otKey}||${nameKey}`;
+    if(!groups[groupKey]){
+      groups[groupKey]={ key:groupKey, orderType:item.orderType, orderTypeKey:otKey, itemName:item.itemName, category:item.category||'', children:[], expanded:expandedState[groupKey]??prevGroups[groupKey]?.expanded??false };
+    }
+    groups[groupKey].children.push(item);
+  });
+  Object.values(groups).forEach(g=>{
+    const children=g.children;
+    g.totalQuantity=children.reduce((s,it)=>s+Number(it.quantity||0),0);
+    g.avgQuality=children.reduce((s,it)=>s+Number(it.quality||0),0)/Math.max(1,children.length);
+    g.bestPrice=g.orderTypeKey==='buy'?Math.max(...children.map(c=>Number(c.unitPrice||0))):Math.min(...children.map(c=>Number(c.unitPrice||0)));
+    g.count=children.length;
+  });
+}
+
+// Build displayData
+function buildDisplayData(qRaw=''){
+  displayData=[];
+  if(!grouping) filteredData.forEach(it=>displayData.push({type:'row',item:it}));
+  else{
+    let groupArray=Object.values(groups);
+    if(sortColumns.length>0){
+      groupArray.sort((a,b)=>{
+        for(const s of sortColumns){
+          let valA=s.key==='unitPrice'?a.bestPrice:a[s.key];
+          let valB=s.key==='unitPrice'?b.bestPrice:b[s.key];
+          if(typeof valA==='string'||typeof valB==='string'){valA=String(valA||'').toLowerCase(); valB=String(valB||'').toLowerCase();}
+          else{valA=valA??0; valB=valB??0;}
+          if(valA<valB) return -1*s.dir;
+          if(valA>valB) return 1*s.dir;
+        }
+        return 0;
+      });
+    }else groupArray.sort((a,b)=>(a.itemName||'').localeCompare(b.itemName||''));
+    groupArray.forEach(g=>{
+      if(g.count===1) displayData.push({type:'row',item:g.children[0]});
+      else{
+        displayData.push({type:'group',groupKey:g.key,group:g});
+        if(g.expanded){
+          let children=g.children.slice();
+          if(sortColumns.length>0){
+            children.sort((x,y)=>{
+              for(const s of sortColumns){
+                let a=s.key==='unitPrice'?Number(x.unitPrice||0):x[s.key];
+                let b=s.key==='unitPrice'?Number(y.unitPrice||0):y[s.key];
+                if(typeof a==='string'||typeof b==='string'){a=String(a||'').toLowerCase(); b=String(b||'').toLowerCase();}
+                else{a=a??0;b=b??0;}
+                if(a<b) return -1*s.dir; if(a>b) return 1*s.dir;
+              }
+              return 0;
+            });
+          }
+          children.forEach(c=>displayData.push({type:'child',groupKey:g.key,item:c}));
+        }
+      }
+    });
+  }
+}
+
+// Filter & sort
+function applyFilterAndSort(){
+  const raw=currentData||[];
+  const filterVal=orderFilter.value;
+  const q=(searchBox.value||'').trim().toLowerCase();
+  filteredData=raw.filter(item=>{
+    if(!item) return false;
+    const ot=String(item.orderType||'').toLowerCase();
+    if(filterVal!=='all'&&!ot.includes(filterVal)) return false;
+    if(q&&!String(item.itemName||'').toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  if(!grouping) filteredData = sortArray(filteredData);
+  else buildGroups();
+
+  buildDisplayData(searchBox.value||'');
+  updateVirtualScroll(searchBox.value||'');
+}
+
+function sortArray(arr){
+  if(sortColumns.length===0) return arr;
+  return arr.slice().sort((a,b)=>{
+    for(const s of sortColumns){
+      let valA=s.key==='unitPrice'?Number(a.unitPrice||0):a[s.key];
+      let valB=s.key==='unitPrice'?Number(b.unitPrice||0):b[s.key];
+      if(typeof valA==='string'||typeof valB==='string'){valA=String(valA||'').toLowerCase(); valB=String(valB||'').toLowerCase();}
+      else{valA=valA??0; valB=valB??0;}
+      if(valA<valB) return -1*s.dir; if(valA>valB) return 1*s.dir;
+    }
+    return 0;
+  });
+}
+
+// Virtual scroll
+function updateVirtualScroll(qRaw=''){
+  const totalRows=displayData.length;
+  const containerHeight=tableContainer.clientHeight;
+  if(totalRows===0){
+    tbody.innerHTML=`<tr><td class="no-rows" colspan="6" style="height:${rowHeight}px">No rows to display</td></tr>`;
+    tbody.style.transform=`translateY(0px)`; tbody.style.paddingBottom=`0px`; matchColumnWidths(); return;
+  }
+  const scrollTop=Math.min(tableContainer.scrollTop,Math.max(0,totalRows*rowHeight-containerHeight));
+  const startRow=Math.max(0,Math.floor(scrollTop/rowHeight));
+  const visibleCount=Math.ceil(containerHeight/rowHeight)+buffer;
+  const endRow=Math.min(totalRows,startRow+visibleCount);
+  const visibleRows=displayData.slice(startRow,endRow);
+
+  const fragment=document.createDocumentFragment();
+  visibleRows.forEach(row=>{
+    const tr=document.createElement("tr");
+    if(row.type==='row'){const it=row.item; tr.innerHTML=`<td>${escapeHtml(it.orderType)}</td><td>${highlightText(it.itemName||'',qRaw)}</td><td>${escapeHtml(it.category||'')}</td><td>${escapeHtml(String(it.quality))}</td><td>${Number(it.quantity||0).toLocaleString()}</td><td>${formatWurmCurrency(Number(it.unitPrice||0))}</td>`;}
+    else if(row.type==='group'){const g=row.group; tr.className="group-row"; tr.dataset.groupKey=g.key; tr.innerHTML=`<td><span class="toggle">${g.expanded?'▾':'▸'}</span>${escapeHtml(g.orderType)}</td><td>${highlightText(g.itemName||'',qRaw)}</td><td>${escapeHtml(g.category||'')}</td><td>—</td><td>${g.count} orders</td><td></td>`;}
+    else if(row.type==='child'){const it=row.item; tr.className="child-row"; tr.dataset.parent=row.groupKey; tr.innerHTML=`<td>${escapeHtml(it.orderType)}</td><td class="item-cell">${highlightText(it.itemName||'',qRaw)}</td><td>${escapeHtml(it.category||'')}</td><td>${escapeHtml(String(it.quality))}</td><td>${Number(it.quantity||0).toLocaleString()}</td><td>${formatWurmCurrency(Number(it.unitPrice||0))}</td>`;}
+    fragment.appendChild(tr);
+  });
+  tbody.innerHTML=""; tbody.appendChild(fragment);
+  tbody.style.transform=`translateY(${startRow*rowHeight}px)`;
+  tbody.style.paddingBottom=`${Math.max(0,totalRows-endRow)*rowHeight}px`;
+  matchColumnWidths();
+}
+
+// Column widths
+function matchColumnWidths(){const ths=document.querySelectorAll("thead th");const firstRow=tbody.querySelector("tr");if(!firstRow)return;ths.forEach((th,i)=>{const td=firstRow.children[i];if(td)td.style.width=th.offsetWidth+"px";});}
+
+// Sorting
+function setupSorting(){
+  document.querySelectorAll("th[data-key]").forEach(header=>{
+    header.addEventListener("click", ev=>{
+      const key=header.dataset.key; const shift=ev.shiftKey;
+      if(!shift){
+        const existing=sortColumns.find(s=>s.key===key);
+        if(sortColumns.length===1 && existing) existing.dir*=-1;
+        else sortColumns=[{key:key,dir:1}];
+      } else {
+        const existing=sortColumns.find(s=>s.key===key);
+        if(existing) existing.dir*=-1;
+        else sortColumns.push({key:key,dir:1});
+      }
+      updateSortVisuals();
+      applyFilterAndSort();
+    });
+  });
+}
+
+function updateSortVisuals(){
+  document.querySelectorAll("th[data-key]").forEach(h=>h.querySelectorAll(".arrow").forEach(a=>a.remove()));
+  sortColumns.forEach((s,i)=>{
+    const h=document.querySelector(`th[data-key="${s.key}"]`);
+    if(h){
+      const arrow=document.createElement("span");
+      arrow.className="arrow";
+      arrow.textContent=s.dir===1?"▲":"▼";
+      // priority color: first=high, second=medium, third=low
+      const cls=i===0?'high':i===1?'medium':'low';
+      arrow.classList.add(cls);
+      const p=document.createElement("span"); p.className="priority"; p.textContent=(i+1);
+      arrow.appendChild(p);
+      h.appendChild(arrow);
+    }
+  });
+}
+
+function clearSortingVisuals(){document.querySelectorAll("th[data-key]").forEach(h=>h.querySelectorAll(".arrow").forEach(a=>a.remove()));}
+
+// Toggle group
+function toggleGroup(gk){if(!groups[gk])return;groups[gk].expanded=!groups[gk].expanded;expandedState[gk]=groups[gk].expanded;buildDisplayData(searchBox.value||'');updateVirtualScroll(searchBox.value||'');}
+tbody.addEventListener('click',ev=>{const tr=ev.target.closest('tr');if(!tr)return;const gk=tr.dataset.groupKey;if(gk)toggleGroup(gk);});
+
+// Logging
+function logEvent(msg){const now=luxon.DateTime.now().toFormat("HH:mm:ss");const log=document.getElementById("log");log.innerHTML=`<div>[${now}] ${escapeHtml(msg)}</div>`+log.innerHTML;while(log.children.length>200)log.removeChild(log.lastChild);}
+
+// Debounced search
+const debouncedApply=debounce(()=>applyFilterAndSort(),250);
+searchBox.addEventListener("input",()=>{if(orderFilter.value!=='all')orderFilter.value='all'; sortColumns=[]; clearSortingVisuals(); debouncedApply();});
+orderFilter.addEventListener("change",()=>applyFilterAndSort());
+groupToggle.addEventListener("change",()=>{grouping=!!groupToggle.checked; buildGroups(); buildDisplayData(searchBox.value||''); updateVirtualScroll(searchBox.value||'');});
+tableContainer.addEventListener("scroll",()=>updateVirtualScroll(searchBox.value||''));
+resetBtn.addEventListener("click", ()=>{
+  searchBox.value=''; orderFilter.value='all'; groupToggle.checked=false; grouping=false; sortColumns=[];
+  clearSortingVisuals(); tableContainer.scrollTop=0; applyFilterAndSort();
+});
+
+setupSorting(); fetchData(); setInterval(fetchData,30000);
+window.addEventListener("resize",matchColumnWidths);
+</script>
+</body>
+</html>
